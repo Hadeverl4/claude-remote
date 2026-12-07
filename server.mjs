@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { query, listSessions, getSessionMessages } from '@anthropic-ai/claude-agent-sdk';
 
@@ -40,7 +40,7 @@ const MODELS = (process.env.MODEL_CHOICES || '').split(',').map(s => s.trim()).f
 // Env truyền cho Claude Code: toàn bộ env hiện tại (đã gồm ANTHROPIC_* từ .env), bỏ biến riêng của server.
 function childEnv() {
   const env = { ...process.env };
-  for (const k of ['ACCESS_TOKEN', 'PORT', 'HOST', 'DEFAULT_CWD', 'DEFAULT_PERMISSION_MODE', 'IDLE_MINUTES', 'MODEL_CHOICES']) delete env[k];
+  for (const k of ['ACCESS_TOKEN', 'PORT', 'HOST', 'DEFAULT_CWD', 'DEFAULT_PERMISSION_MODE', 'IDLE_MINUTES', 'MODEL_CHOICES', 'TUNNEL', 'OPEN_CONNECT_PAGE']) delete env[k];
   for (const [k, v] of Object.entries(env)) if (v === '') delete env[k]; // biến để trống trong .env = không đặt
   return env;
 }
@@ -49,6 +49,7 @@ function childEnv() {
 // Cookie phiên = HMAC(ACCESS_TOKEN): giữ đăng nhập qua restart; đổi token là mọi thiết bị bị đăng xuất.
 const SESSION_COOKIE = crypto.createHmac('sha256', ACCESS_TOKEN).update('claude-remote-session-v1').digest('base64url');
 const loginFails = new Map(); // ip -> {n, until}
+const globalFails = []; // thời điểm các lần đăng nhập sai (mọi IP)
 
 function safeEqual(a, b) {
   const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
@@ -84,8 +85,13 @@ const SECURITY_HEADERS = {
 function clientIp(req) {
   const remote = req.socket.remoteAddress || '';
   const fromLocalProxy = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (!fromLocalProxy) return remote;
+  // cf-connecting-ip do Cloudflare đặt (client không giả được qua Cloudflare).
+  // Với X-Forwarded-For lấy phần tử CUỐI — do proxy gần nhất thêm vào; phần đầu client tự ghi được.
+  const cf = req.headers['cf-connecting-ip'];
+  if (cf) return String(cf).trim();
   const xff = req.headers['x-forwarded-for'];
-  return fromLocalProxy && xff ? xff.split(',')[0].trim() : remote;
+  return xff ? xff.split(',').pop().trim() : remote;
 }
 
 // Chống CSRF (cùng với cookie SameSite=Strict): request thay đổi trạng thái phải có header tùy chỉnh.
@@ -111,12 +117,12 @@ function readBody(req, limit = 25 * 1024 * 1024) {
     let size = 0; const chunks = [];
     req.on('data', c => {
       size += c.length;
-      if (size > limit) { reject(new Error('Body quá lớn')); req.destroy(); return; }
+      if (size > limit) { reject(Object.assign(new Error('Body quá lớn'), { status: 413 })); req.destroy(); return; }
       chunks.push(c);
     });
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
-      try { resolve(raw ? JSON.parse(raw) : {}); } catch { reject(new Error('JSON không hợp lệ')); }
+      try { resolve(raw ? JSON.parse(raw) : {}); } catch { reject(Object.assign(new Error('JSON không hợp lệ'), { status: 400 })); }
     });
     req.on('error', reject);
   });
@@ -196,7 +202,9 @@ class Runner {
     this.model = model || process.env.ANTHROPIC_MODEL || '';
     this.log = [];
     this.seq = 0;
-    this.clients = new Set();
+    this.recent = []; // sự kiện tạm (delta, status) — không lưu vào log nhưng vẫn giao cho client đang poll
+    this.waiters = new Set(); // các long-poll đang chờ sự kiện mới
+    this.lastPoll = 0;
     this.pending = new Map();
     this.busy = false;
     this.title = '';
@@ -209,13 +217,40 @@ class Runner {
   emit(ev, persist = true) {
     ev.seq = ++this.seq;
     ev.ts = Date.now();
-    if (persist) {
-      this.log.push(ev);
-      if (this.log.length > 3000) this.log.splice(0, this.log.length - 3000);
-    }
-    const line = `id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`;
-    for (const res of this.clients) res.write(line);
+    const buf = persist ? this.log : this.recent;
+    buf.push(ev);
+    if (buf.length > (persist ? 3000 : 1500)) buf.splice(0, buf.length - (persist ? 3000 : 1500));
+    for (const wake of this.waiters) wake();
   }
+
+  eventsAfter(after) {
+    const out = [];
+    for (const ev of this.log) if (ev.seq > after) out.push(ev);
+    for (const ev of this.recent) if (ev.seq > after) out.push(ev);
+    return out.sort((a, b) => a.seq - b.seq);
+  }
+
+  // Long-poll: trả ngay nếu có sự kiện mới, không thì chờ tối đa `ms`.
+  // Dùng thay cho SSE vì Cloudflare Quick Tunnel không chuyển tiếp SSE.
+  poll(after, ms, req) {
+    this.lastPoll = Date.now();
+    const ready = this.eventsAfter(after);
+    if (ready.length || this.closed) return Promise.resolve(ready);
+    return new Promise(resolve => {
+      let timer;
+      const done = () => {
+        clearTimeout(timer); this.waiters.delete(wake); this.lastPoll = Date.now();
+        // gom thêm chút để delta văn bản đi theo cụm thay vì từng mẩu
+        setTimeout(() => resolve(this.eventsAfter(after)), 60);
+      };
+      const wake = () => done();
+      this.waiters.add(wake);
+      timer = setTimeout(done, ms);
+      req.on('close', () => { clearTimeout(timer); this.waiters.delete(wake); });
+    });
+  }
+
+  get watching() { return this.waiters.size > 0 || Date.now() - this.lastPoll < 60_000; }
 
   setBusy(b) {
     if (this.busy === b) return;
@@ -356,7 +391,7 @@ class Runner {
     for (const [, p] of this.pending) p.finish({ behavior: 'deny', message: 'Phiên đã đóng' }, 'Đã đóng');
     this.inbox.close();
     try { this.q?.close(); } catch {}
-    for (const res of this.clients) res.end();
+    for (const wake of this.waiters) wake();
     runners.delete(this.id);
   }
 
@@ -364,7 +399,7 @@ class Runner {
     return {
       id: this.id, cwd: this.cwd, sessionId: this.sessionId, busy: this.busy, title: this.title,
       permissionMode: this.permissionMode, model: this.model, pending: this.pending.size,
-      lastActivity: this.lastActivity, clients: this.clients.size,
+      lastActivity: this.lastActivity, watching: this.watching,
     };
   }
 }
@@ -374,7 +409,7 @@ setInterval(() => {
   const now = Date.now();
   for (const [ip, f] of loginFails) if (f.until < now && loginFails.size > 1000) loginFails.delete(ip);
   for (const r of runners.values()) {
-    if (!r.busy && r.pending.size === 0 && r.clients.size === 0 && now - r.lastActivity > IDLE_MINUTES * 60_000) {
+    if (!r.busy && r.pending.size === 0 && !r.watching && now - r.lastActivity > IDLE_MINUTES * 60_000) {
       console.log('[idle] đóng phiên', r.id);
       r.close();
     }
@@ -421,8 +456,13 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/login' && req.method === 'POST') {
       const f = loginFails.get(ip);
       if (f && f.until > Date.now()) return send(res, 429, { error: 'Thử sai quá nhiều, đợi vài phút' });
+      // Giới hạn tổng (mọi IP) để chống dò token phân tán: tối đa 50 lần sai / 10 phút.
+      const now = Date.now();
+      while (globalFails.length && globalFails[0] < now - 10 * 60_000) globalFails.shift();
+      if (globalFails.length >= 50) return send(res, 429, { error: 'Tạm khoá đăng nhập, thử lại sau' });
       const { token } = await readBody(req);
       if (!token || !safeEqual(token, ACCESS_TOKEN)) {
+        globalFails.push(now);
         const n = (f?.n || 0) + 1;
         loginFails.set(ip, { n, until: n >= 8 ? Date.now() + 10 * 60_000 : 0 });
         return send(res, 401, { error: 'Sai token' });
@@ -432,7 +472,19 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true }, { 'Set-Cookie': `cr_session=${SESSION_COOKIE}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000${secure}` });
     }
 
-    if (!isAuthed(req)) return send(res, 401, { error: 'Chưa đăng nhập' });
+    if (!isAuthed(req)) {
+      // Bearer token sai cũng bị tính như đăng nhập sai (chống dò token qua header).
+      if (req.headers.authorization) {
+        const f = loginFails.get(ip);
+        const now = Date.now();
+        while (globalFails.length && globalFails[0] < now - 10 * 60_000) globalFails.shift();
+        if ((f && f.until > now) || globalFails.length >= 50) return send(res, 429, { error: 'Thử sai quá nhiều, đợi vài phút' });
+        const n = (f?.n || 0) + 1;
+        loginFails.set(ip, { n, until: n >= 8 ? now + 10 * 60_000 : 0 });
+        globalFails.push(now);
+      }
+      return send(res, 401, { error: 'Chưa đăng nhập' });
+    }
 
     if (p === '/api/me') {
       return send(res, 200, {
@@ -481,16 +533,13 @@ const server = http.createServer(async (req, res) => {
       if (!action && req.method === 'GET') return send(res, 200, r.info());
       if (!action && req.method === 'DELETE') { r.close(); return send(res, 200, { ok: true }); }
 
-      if (action === 'events') {
-        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-        const after = Number(req.headers['last-event-id'] || url.searchParams.get('after') || 0);
-        res.write(`data: ${JSON.stringify({ kind: 'hello', info: r.info() })}\n\n`);
-        for (const ev of r.log) if (ev.seq > after) res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
-        // gửi lại các yêu cầu quyền đang chờ (phòng khi đã bị cắt khỏi log)
-        r.clients.add(res);
-        const ping = setInterval(() => res.write(': ping\n\n'), 20_000);
-        req.on('close', () => { clearInterval(ping); r.clients.delete(res); });
-        return;
+      if (action === 'poll' && req.method === 'GET') {
+        const after = Math.max(0, Number(url.searchParams.get('after')) || 0);
+        const wait = Math.min(25_000, Math.max(0, Number(url.searchParams.get('wait')) || 25_000));
+        // now=1: lần tải đầu, trả ngay (kể cả khi chưa có sự kiện) để hiện trạng thái phiên
+        const events = await r.poll(after, url.searchParams.get('now') === '1' ? 0 : wait, req);
+        if (res.writableEnded || req.destroyed) return;
+        return send(res, 200, { info: r.info(), closed: r.closed, events });
       }
 
       if (req.method !== 'POST') return send(res, 405, { error: 'Method' });
@@ -510,18 +559,93 @@ const server = http.createServer(async (req, res) => {
     send(res, 404, { error: 'Not found' });
   } catch (e) {
     console.error(e);
-    if (!res.headersSent) send(res, 500, { error: String(e.message || e) });
+    if (!res.headersSent) send(res, e.status || 500, { error: String(e.message || e) });
   }
 });
+
+// ---------- Truy cập từ điện thoại: đường hầm HTTPS ----------
+// TUNNEL=cloudflare (mặc định): cloudflared quick tunnel, link https://*.trycloudflare.com (đổi mỗi lần khởi động)
+// TUNNEL=tailscale: tailscale serve, link cố định https://<máy>.<tailnet>.ts.net (chỉ thiết bị trong tailnet)
+// TUNNEL=none: không mở đường hầm (dùng LAN hoặc tự cấu hình)
+const TUNNEL = (process.env.TUNNEL || 'cloudflare').toLowerCase();
+const CONNECT_FILE = path.join(ROOT, 'connect.html');
+let tunnelProc = null, stopping = false;
+
+async function publishLink(url, kind) {
+  const link = `${url}/#t=${ACCESS_TOKEN}`;
+  console.log(`\n📱 Mở trên điện thoại (${kind}):\n   ${url}\n   (link đăng nhập nhanh + mã QR: ${CONNECT_FILE})\n`);
+  let qr = '';
+  try { qr = await (await import('qrcode')).toString(link, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }); } catch {}
+  const e = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  fs.writeFileSync(CONNECT_FILE, `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kết nối Claude Remote</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#141413;color:#f0eee6;font:15px/1.5 system-ui,sans-serif}
+.c{background:#1e1d1b;border:1px solid #34322e;border-radius:22px;padding:28px;max-width:380px;text-align:center}h1{font-size:20px;margin:0 0 6px}p{color:#8f8c83;margin:0 0 18px}
+.qr{background:#fff;border-radius:14px;padding:12px;width:260px;margin:0 auto 18px}a{color:#e88a6b;word-break:break-all}small{display:block;margin-top:16px;color:#8f8c83}</style></head>
+<body><div class="c"><h1>Quét bằng điện thoại</h1><p>Mở camera điện thoại và quét mã để đăng nhập Claude Remote.</p>
+<div class="qr">${qr}</div><a href="${e(link)}">${e(url)}</a>
+<small>Mã QR chứa mật khẩu đăng nhập — đừng chia sẻ ảnh chụp trang này.<br>Kết nối: ${e(kind)} · tạo lúc ${new Date().toLocaleString('vi-VN')}</small></div></body></html>`);
+  if (process.env.OPEN_CONNECT_PAGE !== '0') {
+    execFile('cmd', ['/c', 'start', '', CONNECT_FILE], { windowsHide: true }, () => {});
+  }
+}
+
+// Nếu lần trước server bị tắt đột ngột, cloudflared cũ có thể còn chạy: dọn theo PID đã lưu.
+const PID_FILE = path.join(ROOT, '.tunnel.pid');
+function killStaleTunnel() {
+  try {
+    const pid = Number(fs.readFileSync(PID_FILE, 'utf8'));
+    // lọc theo cả PID lẫn tên file: không bao giờ kill nhầm tiến trình khác được cấp lại PID cũ
+    if (pid) execFile('taskkill', ['/F', '/FI', `PID eq ${pid}`, '/FI', 'IMAGENAME eq cloudflared.exe'], { windowsHide: true }, () => {});
+  } catch {}
+}
+
+function startCloudflare() {
+  console.log('[tunnel] Đang mở Cloudflare Tunnel…');
+  const proc = spawn('cloudflared', ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${PORT}`], { windowsHide: true });
+  tunnelProc = proc;
+  if (proc.pid) fs.writeFileSync(PID_FILE, String(proc.pid));
+  let found = false;
+  const onData = d => {
+    const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(String(d));
+    if (m && !found) { found = true; publishLink(m[0], 'Cloudflare Tunnel'); }
+  };
+  proc.stdout.on('data', onData);
+  proc.stderr.on('data', onData);
+  proc.on('error', e => console.log('[tunnel] Không chạy được cloudflared:', e.message, '— cài từ https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/'));
+  proc.on('exit', code => {
+    tunnelProc = null;
+    if (stopping) return;
+    console.log(`[tunnel] cloudflared đã thoát (mã ${code}), thử lại sau 10 giây — link mới sẽ khác link cũ.`);
+    setTimeout(startCloudflare, 10_000);
+  });
+}
+
+function startTailscale() {
+  execFile('tailscale', ['serve', '--bg', `http://127.0.0.1:${PORT}`], { timeout: 20_000, windowsHide: true }, err => {
+    if (err) return console.log('[tunnel] tailscale serve lỗi:', String(err.message).split('\n')[0], '— đã đăng nhập Tailscale chưa?');
+    execFile('tailscale', ['status', '--json'], { timeout: 5000, windowsHide: true }, (err2, stdout) => {
+      try {
+        const dns = JSON.parse(stdout).Self?.DNSName?.replace(/\.$/, '');
+        if (dns) publishLink(`https://${dns}`, 'Tailscale');
+      } catch { console.log('[tunnel] Không đọc được tên máy Tailscale'); }
+    });
+  });
+}
+
+function shutdown() {
+  stopping = true;
+  try { tunnelProc?.kill(); } catch {}
+  for (const r of runners.values()) r.close();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+process.on('exit', () => { try { tunnelProc?.kill(); } catch {} });
 
 server.listen(PORT, HOST, () => {
   console.log(`\nClaude Remote đang chạy: http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   console.log(`Provider: ${process.env.ANTHROPIC_BASE_URL || '(mặc định Anthropic)'}  Model: ${process.env.ANTHROPIC_MODEL || '(mặc định)'}`);
-  execFile('tailscale', ['status', '--json'], { timeout: 5000, windowsHide: true }, (err, stdout) => {
-    if (err) return console.log('Tailscale: chưa chạy — xem README để truy cập từ điện thoại.');
-    try {
-      const dns = JSON.parse(stdout).Self?.DNSName?.replace(/\.$/, '');
-      if (dns) console.log(`Từ điện thoại (sau khi chạy "tailscale serve"): https://${dns}/#t=${ACCESS_TOKEN}`);
-    } catch {}
-  });
+  if (TUNNEL === 'cloudflare') { killStaleTunnel(); setTimeout(startCloudflare, 500); }
+  else if (TUNNEL === 'tailscale') startTailscale();
+  else console.log('[tunnel] Tắt (TUNNEL=none).');
 });

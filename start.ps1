@@ -1,5 +1,7 @@
-﻿# Khởi động Claude Remote (+ Tailscale Serve nếu có)
+﻿# Khởi động Claude Remote (server tự mở đường hầm HTTPS theo TUNNEL trong .env)
 # Dùng:  powershell -ExecutionPolicy Bypass -File start.ps1
+#        thêm -Log để ghi log vào server.log (dùng khi chạy ẩn lúc khởi động máy)
+param([switch]$Log)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Set-Location $PSScriptRoot
@@ -10,20 +12,11 @@ if (-not (Test-Path .env)) {
   notepad .env
   exit 1
 }
-if (-not (Test-Path node_modules)) { npm install }
+if (-not (Test-Path node_modules)) { npm install --omit=dev }
 
-$port = 8787
-$m = Select-String -Path .env -Pattern '^\s*PORT\s*=\s*(\d+)' | Select-Object -First 1
-if ($m) { $port = $m.Matches[0].Groups[1].Value }
-
-$ts = Get-Command tailscale -ErrorAction SilentlyContinue
-if ($ts) {
-  try {
-    & tailscale serve --bg "http://127.0.0.1:$port" | Out-Null
-    Write-Host "Tailscale Serve: https://<tên-máy>.<tailnet>.ts.net -> 127.0.0.1:$port" -ForegroundColor Green
-  } catch {
-    Write-Host "Không bật được Tailscale Serve (đã đăng nhập Tailscale chưa?). Vẫn chạy server local." -ForegroundColor Yellow
-  }
+if ($Log) {
+  $ErrorActionPreference = 'Continue'
+  node server.mjs *> server.log
+} else {
+  node server.mjs
 }
-
-node server.mjs

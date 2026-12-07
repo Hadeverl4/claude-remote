@@ -1,3 +1,6 @@
 node_modules/
 .env
+connect.html
+server.log
+.tunnel.pid
 
