@@ -270,15 +270,51 @@ function sheet({ title, text, body = '', ok = 'OK', danger = false, onOk }) {
 }
 function modelSheet() {
   const cur = current.info?.model || '';
-  const opts = [...new Set([ME.defaultModel, ...ME.models].filter(Boolean))];
+  const runnerId = current.id;
+  const apply = model => {
+    setStatus({ model });
+    api(`/api/runners/${runnerId}/model`, { body: { model } }).then(() => toast(model ? 'Đã đổi sang ' + model : 'Dùng model mặc định')).catch(fail);
+  };
   const s = sheet({
-    title: 'Đổi model', text: 'Áp dụng cho phiên này. Để trống để dùng model mặc định trong .env.',
-    body: `<label class="field"><span style="color:var(--muted)">${I.cpu}</span><input type="text" id="mdl" value="${esc(cur)}" placeholder="tên-model" autocapitalize="off" spellcheck="false"></label>
-      ${opts.length ? `<div class="opts">${opts.map(m => `<button data-m="${esc(m)}">${esc(m)}</button>`).join('')}</div>` : '<div style="height:14px"></div>'}`,
-    ok: 'Lưu',
-    onOk: s => { const model = s.querySelector('#mdl').value.trim(); setStatus({ model }); api(`/api/runners/${current.id}/model`, { body: { model } }).catch(fail); },
+    title: 'Chọn model', text: 'Áp dụng cho phiên này. Chạm để chọn, hoặc gõ tên model bất kỳ rồi bấm Dùng.',
+    body: `<div class="row2"><label class="field" style="flex:1">${I.search}<input type="text" id="mdl" placeholder="Tìm hoặc gõ tên model…" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+      <button class="ibtn" id="mdlRefresh" aria-label="Tải lại danh sách">${I.refresh}</button></div>
+      <div class="mlist" id="mlist"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
+      <div class="mnote" id="mnote"></div>`,
+    ok: 'Dùng',
+    onOk: s => { const v = s.querySelector('#mdl').value.trim(); if (!v) { toast('Gõ tên model hoặc chọn trong danh sách'); return false; } apply(v); },
   });
-  s.querySelectorAll('[data-m]').forEach(b => b.onclick = () => { s.querySelector('#mdl').value = b.dataset.m; });
+  s.querySelector('[data-x]').textContent = 'Mặc định';
+  s.querySelector('[data-x]').onclick = () => { apply(''); s.remove(); };
+  const inp = s.querySelector('#mdl'), list = s.querySelector('#mlist'), noteEl = s.querySelector('#mnote');
+  let models = [];
+  const SRC = { config: 'từ .env', provider: 'provider', 'claude-code': 'Claude Code' };
+  const render = () => {
+    const q = inp.value.trim().toLowerCase();
+    const shown = models.filter(m => !q || m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q)).slice(0, 300);
+    list.innerHTML = shown.length ? shown.map(m => `<button class="mrow${m.id === cur ? ' on' : ''}" data-id="${esc(m.id)}">
+        <div class="body"><div class="t">${esc(m.name)}</div>${m.name !== m.id ? `<div class="m mono">${esc(m.id)}</div>` : ''}</div>
+        <span class="badge${m.source === 'config' ? ' live' : ''}">${esc(m.note || SRC[m.source] || '')}</span>${m.id === cur ? `<span class="ok-ic">${I.check}</span>` : ''}</button>`).join('')
+      : `<div class="empty">${q ? 'Không có model khớp. Bấm <b>Dùng</b> để dùng đúng tên vừa gõ.' : 'Không có model nào.'}</div>`;
+    list.querySelectorAll('[data-id]').forEach(b => b.onclick = () => { apply(b.dataset.id); s.remove(); });
+  };
+  const load = async refresh => {
+    list.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div>';
+    try {
+      const r = await api(`/api/models?runner=${encodeURIComponent(runnerId)}${refresh ? '&refresh=1' : ''}`);
+      models = r.models || [];
+      const nCfg = models.filter(m => m.source === 'config').length;
+      noteEl.textContent = r.providerError
+        ? `Provider không trả danh sách model (${r.providerError}). ${models.length ? 'Đang hiện model từ cấu hình / Claude Code. ' : ''}Vẫn có thể gõ tên model.`
+        : `Provider có ${r.providerCount} model${nCfg ? ` · ${nCfg} model đặt trong .env` : ''}`;
+      noteEl.classList.toggle('warn', !!r.providerError);
+      render();
+    } catch (e) { list.innerHTML = `<div class="empty" style="color:var(--danger)">${esc(e.message)}</div>`; }
+  };
+  inp.oninput = render;
+  inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); s.querySelector('[data-ok]').click(); } };
+  s.querySelector('#mdlRefresh').onclick = () => load(true);
+  load(false);
 }
 
 function renderThumbs() {

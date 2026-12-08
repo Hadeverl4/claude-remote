@@ -416,6 +416,85 @@ setInterval(() => {
   }
 }, 60_000);
 
+// ---------- Danh sách model ----------
+// Gộp 3 nguồn: (1) model cấu hình trong .env, (2) GET /v1/models của provider (kiểu Anthropic hoặc OpenAI/OpenRouter),
+// (3) danh sách Claude Code tự biết (supportedModels) khi provider không trả danh sách.
+let modelCache = { at: 0, models: [], error: null };
+
+function configuredModels() {
+  const out = [];
+  const add = (id, note) => { if (id && !out.some(m => m.id === id)) out.push({ id, name: id, source: 'config', note }); };
+  add(process.env.ANTHROPIC_MODEL, 'mặc định');
+  add(process.env.ANTHROPIC_DEFAULT_OPUS_MODEL, 'opus');
+  add(process.env.ANTHROPIC_DEFAULT_SONNET_MODEL, 'sonnet');
+  add(process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'haiku');
+  for (const m of MODELS) add(m);
+  return out;
+}
+
+async function fetchProviderModels() {
+  const base = (process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
+  const headers = { accept: 'application/json', 'anthropic-version': '2023-06-01' };
+  if (process.env.ANTHROPIC_API_KEY) headers['x-api-key'] = process.env.ANTHROPIC_API_KEY;
+  if (process.env.ANTHROPIC_AUTH_TOKEN) headers.authorization = `Bearer ${process.env.ANTHROPIC_AUTH_TOKEN}`;
+  else if (process.env.CLAUDE_CODE_OAUTH_TOKEN) {
+    headers.authorization = `Bearer ${process.env.CLAUDE_CODE_OAUTH_TOKEN}`;
+    headers['anthropic-beta'] = 'oauth-2025-04-20';
+  }
+  // Token chỉ gửi tới đúng ANTHROPIC_BASE_URL — nơi Claude Code vốn đã gửi nó.
+  const urls = /\/v1$/.test(base) ? [`${base}/models`] : [`${base}/v1/models`, `${base}/models`];
+  let firstErr = null; // báo lỗi của đường dẫn chính (/v1/models), không để đường dẫn dự phòng đè lên
+  for (const u of urls) {
+    try {
+      const models = [];
+      let next = `${u}?limit=1000`;
+      for (let page = 0; next && page < 20; page++) {
+        const r = await fetch(next, { headers, signal: AbortSignal.timeout(8000) });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const j = await r.json();
+        const list = Array.isArray(j) ? j : Array.isArray(j.data) ? j.data : Array.isArray(j.models) ? j.models : null;
+        if (!list) throw new Error('định dạng không nhận ra');
+        for (const m of list) {
+          const id = typeof m === 'string' ? m : m.id || m.name;
+          if (id && !models.some(x => x.id === id)) models.push({ id: String(id), name: String(m.display_name || m.name || id), source: 'provider' });
+        }
+        // phân trang kiểu Anthropic
+        next = j.has_more && j.last_id ? `${u}?limit=1000&after_id=${encodeURIComponent(j.last_id)}` : null;
+      }
+      return { models };
+    } catch (e) { firstErr ??= e.name === 'TimeoutError' ? 'hết thời gian chờ' : e.message; }
+  }
+  return { models: [], error: firstErr || 'không rõ' };
+}
+
+async function listModels({ refresh, runner }) {
+  if (refresh || Date.now() - modelCache.at > 10 * 60_000) {
+    const { models, error } = await fetchProviderModels();
+    modelCache = { at: Date.now(), models, error: error || null };
+  }
+  const merged = configuredModels();
+  for (const m of modelCache.models) {
+    const dup = merged.find(x => x.id === m.id);
+    if (dup) dup.name = m.name; // giữ nhãn .env nhưng dùng tên hiển thị của provider
+    else merged.push(m);
+  }
+  // Provider không liệt kê được: dùng danh sách Claude Code tự biết (aliases opus/sonnet/haiku…)
+  if (!modelCache.models.length && runner?.q) {
+    try {
+      const sm = await Promise.race([runner.q.supportedModels(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 5000))]);
+      for (const m of sm || []) if (m.value && !merged.some(x => x.id === m.value)) merged.push({ id: m.value, name: m.displayName || m.value, source: 'claude-code', note: m.description });
+    } catch {}
+  }
+  // Phiên chưa chạy lần nào: vẫn đưa các tên gọi chuẩn của Claude Code (với provider bên thứ ba,
+  // chúng trỏ tới ANTHROPIC_DEFAULT_OPUS/SONNET/HAIKU_MODEL).
+  if (!modelCache.models.length && !merged.some(m => m.source === 'claude-code')) {
+    for (const [id, name] of [['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku']]) {
+      if (!merged.some(m => m.id === id)) merged.push({ id, name, source: 'claude-code' });
+    }
+  }
+  return { models: merged, providerCount: modelCache.models.length, providerError: modelCache.error, fetchedAt: modelCache.at };
+}
+
 // ---------- HTTP ----------
 const PUBLIC = path.join(ROOT, 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
@@ -491,6 +570,11 @@ const server = http.createServer(async (req, res) => {
         ok: true, defaultCwd: DEFAULT_CWD, defaultMode: DEFAULT_MODE, models: MODELS,
         defaultModel: process.env.ANTHROPIC_MODEL || '', baseUrl: process.env.ANTHROPIC_BASE_URL || '(mặc định Anthropic)',
       });
+    }
+
+    if (p === '/api/models') {
+      const r = runners.get(url.searchParams.get('runner') || '');
+      return send(res, 200, await listModels({ refresh: url.searchParams.get('refresh') === '1', runner: r }));
     }
 
     if (p === '/api/projects') return send(res, 200, await projectList());
